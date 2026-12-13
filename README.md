@@ -1,6 +1,6 @@
 # VMPeel
 
-Headless x64 unpacker and IAT rebuilder for VMProtect PE32+ executables built with packing, memory protection, and import protection (virtualization disabled). Tested against **VMProtect 3.10.4 Lite**.
+Headless x64 unpacker and IAT rebuilder for VMProtect PE32+ executables built with packing, memory protection, and import protection.
 
 ## How VMProtect's Packer Works
 
