@@ -28,7 +28,9 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
 
     if low.endswith("!rtlallocateheap") or low.endswith("!heapalloc"):
         addr = env.alloc_mem(r8)
-        env.safe_write(addr, b"\x00" * min(r8, 0x1000))
+        zlen = min(r8, 0x1000000) if (rdx & 8) else min(r8, 0x1000)
+        if zlen > 0:
+            env.safe_write(addr, b"\x00" * zlen)
         info["size"] = hex(r8); info["ptr"] = hex(addr)
         ret_val = addr
     elif low.endswith("!rtlreallocateheap") or low.endswith("!heaprealloc"):
@@ -44,6 +46,28 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
         ret_val = 1
     elif low.endswith("!getprocessheap"):
         ret_val = env.HEAP_BASE
+    elif low.endswith("!localalloc") or low.endswith("!globalalloc"):
+        addr = env.alloc_mem(rdx)
+        zlen = min(rdx, 0x1000000) if (rcx & 0x40) else min(rdx, 0x1000)
+        if zlen > 0:
+            env.safe_write(addr, b"\x00" * zlen)
+        info["size"] = hex(rdx); info["ptr"] = hex(addr)
+        ret_val = addr
+    elif low.endswith("!localrealloc") or low.endswith("!globalrealloc"):
+        new_ptr = env.alloc_mem(rdx)
+        old_sz = env.alloc_blocks.get(rcx, 0)
+        if rcx and old_sz:
+            env.safe_write(new_ptr, bytes(uc.mem_read(rcx, min(old_sz, rdx))))
+        info["size"] = hex(rdx); info["ptr"] = hex(new_ptr)
+        ret_val = new_ptr
+    elif low.endswith("!localsize") or low.endswith("!globalsize"):
+        ret_val = env.alloc_blocks.get(rcx, 0)
+    elif low.endswith("!localfree") or low.endswith("!globalfree"):
+        ret_val = 0
+    elif low.endswith("!locallock") or low.endswith("!globallock"):
+        ret_val = rcx
+    elif low.endswith("!localunlock") or low.endswith("!globalunlock"):
+        ret_val = 0
     elif low.endswith("!virtualalloc"):
         sz = align_up(max(rdx, PAGE), PAGE)
         if rcx != 0:
@@ -64,18 +88,26 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
     elif low.endswith("!ntallocatevirtualmemory") or low.endswith("!zwallocatevirtualmemory"):
         base_req = struct.unpack("<Q", uc.mem_read(rdx, 8))[0] if rdx else 0
         sz = struct.unpack("<Q", uc.mem_read(r9, 8))[0] if r9 else 0
+        alloc_type = stack_qword(0) & 0xFFFFFFFF
         asz = align_up(max(sz, PAGE), PAGE)
         if base_req != 0:
-            cand = base_req & ~0xFFFF
-            if env.is_region_free(cand, asz):
-                uc.mem_map(cand, asz, unicorn.UC_PROT_ALL)
-                env.alloc_blocks[cand] = sz
+            if (alloc_type & 0x2000) == 0 and not env.is_region_free(base_req & ~0xFFF, asz):
+                cand = base_req & ~0xFFF
                 env.safe_write(rdx, struct.pack("<Q", cand))
                 env.safe_write(r9, struct.pack("<Q", asz))
                 info["req"] = hex(base_req); info["size"] = hex(sz); info["ptr"] = hex(cand)
                 ret_val = 0
             else:
-                ret_val = 0xC0000018
+                cand = base_req & ~0xFFFF
+                if env.is_region_free(cand, asz):
+                    uc.mem_map(cand, asz, unicorn.UC_PROT_ALL)
+                    env.alloc_blocks[cand] = sz
+                    env.safe_write(rdx, struct.pack("<Q", cand))
+                    env.safe_write(r9, struct.pack("<Q", asz))
+                    info["req"] = hex(base_req); info["size"] = hex(sz); info["ptr"] = hex(cand)
+                    ret_val = 0
+                else:
+                    ret_val = 0xC0000018
         else:
             addr = env.alloc_mem(sz)
             env.safe_write(rdx, struct.pack("<Q", addr))
@@ -85,18 +117,18 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
     elif low.endswith("!virtualprotect"):
         if r9 and env.is_writable(r9, 4):
             uc.mem_write(r9, struct.pack("<I", 0x20))
-        if env.code_va0 <= rcx < env.code_va1 and (r8 & 0xFF) in (0x10, 0x20):
+        if rcx < env.code_va1 and (rcx + max(rdx, 1)) > env.code_va0 and (r8 & 0xFF) in (0x10, 0x20):
             env.code_reprotected = True
         info["target_rva"] = hex(rcx - env.img_base) if env.img_base <= rcx < env.img_base + env.img_size else hex(rcx)
         info["size"] = hex(rdx); info["prot"] = hex(r8)
         ret_val = 1
     elif low.endswith("!ntprotectvirtualmemory") or low.endswith("!zwprotectvirtualmemory"):
-        bptr = struct.unpack("<Q", uc.mem_read(rdx, 8))[0]
-        sptr = struct.unpack("<Q", uc.mem_read(r8, 8))[0]
+        bptr = struct.unpack("<Q", uc.mem_read(rdx, 8))[0] if rdx else 0
+        sptr = struct.unpack("<Q", uc.mem_read(r8, 8))[0] if r8 else 0
         oldp_ptr = stack_qword(0)
         if oldp_ptr and env.is_writable(oldp_ptr, 4):
             uc.mem_write(oldp_ptr, struct.pack("<I", 0x20))
-        if env.code_va0 <= bptr < env.code_va1 and (r9 & 0xFF) in (0x10, 0x20):
+        if bptr < env.code_va1 and (bptr + max(sptr, 1)) > env.code_va0 and (r9 & 0xFF) in (0x10, 0x20):
             env.code_reprotected = True
         info["target_rva"] = hex(bptr - env.img_base) if env.img_base <= bptr < env.img_base + env.img_size else hex(bptr)
         info["size"] = hex(sptr); info["prot"] = hex(r9)
@@ -178,17 +210,33 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
             except Exception:
                 pass
         info["obj"] = obj_name
-        lp = Path(obj_name.replace("\\??\\", ""))
-        if not lp.exists():
-            cand = WIN32_SYSTEM_DIR / lp.name
-            if cand.exists():
-                lp = cand
-        if lp.exists() and rcx:
-            h = env.alloc_handle()
-            env.file_handles[h] = [lp.read_bytes(), 0, str(lp)]
-            uc.mem_write(rcx, struct.pack("<Q", h))
-            info["handle"] = hex(h)
-            ret_val = 0
+        cleaned = obj_name.strip()
+        if cleaned.lower().startswith("\\??\\"):
+            cleaned = cleaned[4:]
+        elif cleaned.lower().startswith("\\systemroot\\"):
+            cleaned = "C:\\Windows\\" + cleaned[12:]
+        lp = None
+        if cleaned and not cleaned.startswith("\\"):
+            try:
+                cand_p = Path(cleaned)
+                if cand_p.is_file():
+                    lp = cand_p
+                elif cand_p.name:
+                    sys_cand = WIN32_SYSTEM_DIR / cand_p.name
+                    if sys_cand.is_file():
+                        lp = sys_cand
+            except OSError:
+                lp = None
+        if lp is not None and rcx:
+            try:
+                file_bytes = lp.read_bytes()
+                h = env.alloc_handle()
+                env.file_handles[h] = [file_bytes, 0, str(lp)]
+                uc.mem_write(rcx, struct.pack("<Q", h))
+                info["handle"] = hex(h)
+                ret_val = 0
+            except OSError:
+                ret_val = 0xC0000034
         else:
             ret_val = 0xC0000034
     elif low.endswith("!ntreadfile") or low.endswith("!zwreadfile"):
@@ -224,11 +272,12 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
             except Exception:
                 pass
         info["obj"] = obj_name
-        sys_p = WIN32_SYSTEM_DIR / Path(obj_name.replace("\\", "/")).name
-        if sys_p.exists() and rcx:
-            vbase = env.view_cursor
-            _, vsz, _, _ = load_system_dll(sys_p.name, vbase, uc)
-            env.view_cursor += align_up(vsz) + 0x10000
+        sec_leaf = Path(obj_name.replace("\\", "/")).name if obj_name else ""
+        sys_p = (WIN32_SYSTEM_DIR / sec_leaf) if sec_leaf else None
+        if sys_p is not None and sys_p.is_file() and rcx:
+            need_sz = env._pe_image_size(sys_p)
+            vbase = env.alloc_view_va(need_sz)
+            _, vsz, _, _, _, _ = load_system_dll(sys_p.name, vbase, uc)
             h = env.alloc_handle()
             env.section_handles[h] = (vbase, vsz, sys_p.name)
             uc.mem_write(rcx, struct.pack("<Q", h))
@@ -237,18 +286,34 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
         else:
             ret_val = 0xC0000034
     elif low.endswith("!ntcreatesection") or low.endswith("!zwcreatesection"):
-        fh = env.file_handles.get(stack_qword(2))
+        file_h = stack_qword(2)
+        fh = env.file_handles.get(file_h)
         if fh and rcx:
             data, _, fp = fh
-            vbase = env.view_cursor
-            sz = align_up(len(data))
+            sz = align_up(max(len(data), PAGE))
+            vbase = env.alloc_view_va(sz)
             buf = bytearray(data) + b"\x00" * (sz - len(data))
             uc.mem_map(vbase, sz, unicorn.UC_PROT_ALL)
             uc.mem_write(vbase, bytes(buf))
-            env.view_cursor += sz + 0x10000
             h = env.alloc_handle()
             env.section_handles[h] = (vbase, len(data), Path(fp).name)
             uc.mem_write(rcx, struct.pack("<Q", h))
+            info["handle"] = hex(h); info["view_base"] = hex(vbase)
+            ret_val = 0
+        elif file_h == 0 and rcx:
+            req_sz = PAGE
+            if r9:
+                try:
+                    req_sz = struct.unpack("<Q", uc.mem_read(r9, 8))[0] or PAGE
+                except Exception:
+                    req_sz = PAGE
+            sz = align_up(min(max(req_sz, PAGE), 0x04000000))
+            vbase = env.alloc_view_va(sz)
+            uc.mem_map(vbase, sz, unicorn.UC_PROT_ALL)
+            h = env.alloc_handle()
+            env.section_handles[h] = (vbase, sz, "<anon>")
+            uc.mem_write(rcx, struct.pack("<Q", h))
+            info["handle"] = hex(h); info["view_base"] = hex(vbase)
             ret_val = 0
         else:
             ret_val = 0xC0000008
@@ -303,7 +368,6 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
                 env.safe_write(entry_p + 0x28, struct.pack("<II", cnt, cnt))
                 env.safe_write(entry_p + 0x40, struct.pack("<IIIIIIIII", 0x20001, 0x20002, 0x120000, 0x1f000f, 0x1f000f, 0xf0001, 0x200, 0, 0x58))
                 if retlen_p:
-                    # Write ReturnLength last so aliased r8+8 does not clobber header fields
                     env.safe_write(retlen_p, struct.pack("<I", needed))
                 ret_val = 0
         else:
@@ -314,7 +378,6 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
         if r8 and (r8 & 3) != 0:
             ret_val = 0x80000002
         elif rdx in (7, 30):
-            # Probe writability before touching output buffer (preserves caller canary on failure)
             if retlen_p and not env.is_writable(retlen_p, 4):
                 ret_val = 0xC0000005
             elif r9 < 8:
@@ -342,6 +405,12 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
             env.safe_write(r8, struct.pack("<QQQQQQ", 0, env.PEB_ADDR, 0, 0, 0x1234, 0x1000))
             if retlen_p:
                 env.safe_write(retlen_p, struct.pack("<I", 48))
+            ret_val = 0
+        elif rdx in (12, 29, 36) and r8 and r9 >= 4:
+            val_out = 0x1337BEEF if rdx == 36 else 0
+            env.safe_write(r8, struct.pack("<I", val_out))
+            if retlen_p:
+                env.safe_write(retlen_p, struct.pack("<I", 4))
             ret_val = 0
         else:
             ret_val = 0
@@ -477,7 +546,7 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
         ret_val = va
     elif low.endswith("!ldrgetprocedureaddress") or low.endswith("!ldrgetprocedureaddressex") or low.endswith("!ldrgetprocedureaddressforcaller"):
         dn = env.find_dll_by_base(rcx) or "unknown"
-        fn = env.read_ansi_str(rdx) if rdx else ""
+        fn = env.read_ansi_str(rdx) if rdx else (f"ord_{r8}" if r8 else "")
         va = env.resolve_export(dn, fn)
         if r9:
             uc.mem_write(r9, struct.pack("<Q", va))
@@ -633,6 +702,48 @@ def handle_nt_or_win32(env, sym: str, arg1: int, arg2: int, arg3: int, arg4: int
         ret_val = rcx ^ 0x5A5A5A5A5A5A5A5A
     elif low.endswith("!setunhandledexceptionfilter") or low.endswith("!unhandledexceptionfilter"):
         ret_val = 0
+    elif low.endswith("!ntopenkey") or low.endswith("!ntopenkeyex") or low.endswith("!zwopenkey") or low.endswith("!zwopenkeyex"):
+        ret_val = 0xC0000034
+    elif low.endswith("!ntqueryvaluekey") or low.endswith("!zwqueryvaluekey"):
+        ret_val = 0xC0000034
+    elif low.endswith("!regopenkeyexa") or low.endswith("!regopenkeyexw") or low.endswith("!regqueryvalueexa") or low.endswith("!regqueryvalueexw"):
+        ret_val = 2
+    elif low.endswith("!regclosekey"):
+        ret_val = 0
+    elif low.endswith("!rtlgetversion"):
+        if rcx:
+            nt_major, nt_minor = struct.unpack_from("<II", uc.mem_read(env.KUSD + 0x26C, 8))
+            nt_build = struct.unpack_from("<I", uc.mem_read(env.KUSD + 0x260, 4))[0]
+            env.safe_write(rcx + 4, struct.pack("<IIII", nt_major, nt_minor, nt_build, 2))
+        ret_val = 0
+    elif low.endswith("!getsystemdirectorya"):
+        s = b"C:\\Windows\\System32\x00"
+        if rcx and rdx >= len(s):
+            env.safe_write(rcx, s)
+        ret_val = len(s) - 1
+    elif low.endswith("!getsystemdirectoryw"):
+        s = "C:\\Windows\\System32"
+        if rcx and rdx > len(s):
+            env.safe_write(rcx, (s + "\x00").encode("utf-16le"))
+        ret_val = len(s)
+    elif low.endswith("!getwindowsdirectorya"):
+        s = b"C:\\Windows\x00"
+        if rcx and rdx >= len(s):
+            env.safe_write(rcx, s)
+        ret_val = len(s) - 1
+    elif low.endswith("!getwindowsdirectoryw"):
+        s = "C:\\Windows"
+        if rcx and rdx > len(s):
+            env.safe_write(rcx, (s + "\x00").encode("utf-16le"))
+        ret_val = len(s)
+    elif low.endswith("!getprocessaffinitymask"):
+        if rdx:
+            env.safe_write(rdx, struct.pack("<Q", 0xF))
+        if r8:
+            env.safe_write(r8, struct.pack("<Q", 0xF))
+        ret_val = 1
+    elif low.endswith("!setthreadaffinitymask"):
+        ret_val = 1
     else:
         info["UNHANDLED_STUB"] = True
 

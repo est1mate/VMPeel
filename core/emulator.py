@@ -12,7 +12,11 @@ from .win64_env import Win64Env
 
 
 def trace_unpack(target_path: Path, recon: dict, out_dir: Path | None = None, max_chunks: int = 1000) -> tuple[bytes, dict]:
-    pe = pefile.PE(data=target_path.read_bytes(), fast_load=False)
+    pe = pefile.PE(data=target_path.read_bytes(), fast_load=True)
+    pe.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
+        pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXCEPTION"],
+    ])
     opt = pe.OPTIONAL_HEADER
     img_base = opt.ImageBase
     img_size = align_up(opt.SizeOfImage)
@@ -46,8 +50,7 @@ def trace_unpack(target_path: Path, recon: dict, out_dir: Path | None = None, ma
             tgt = sym.split("!FWD->", 1)[1]
             if "." in tgt:
                 tdll, tfn = tgt.split(".", 1)
-                _, tdname = env.ensure_dll_mapped(tdll + ".dll")
-                tva = env.resolve_export(tdname, tfn)
+                tva = env.resolve_export(tdll + ".dll", tfn)
                 if tva:
                     uc_obj.reg_write(uc_x86.UC_X86_REG_RIP, tva)
                     return
@@ -117,12 +120,24 @@ def trace_unpack(target_path: Path, recon: dict, out_dir: Path | None = None, ma
                 uc_obj.reg_write(reg, 0)
         return True
 
-    uc.hook_add(unicorn.UC_HOOK_CODE, on_dll_code, begin=0x7FF800000000, end=0x7FFA00000000)
+    last_fault = [None]
+
+    def on_mem_unmapped(uc_obj, access, address, size, value, user_data):
+        amap = {
+            unicorn.UC_MEM_READ_UNMAPPED: "READ",
+            unicorn.UC_MEM_WRITE_UNMAPPED: "WRITE",
+            unicorn.UC_MEM_FETCH_UNMAPPED: "FETCH",
+        }
+        last_fault[0] = f"{amap.get(access, str(access))}@0x{address:x}(sz={size})"
+        return False
+
+    uc.hook_add(unicorn.UC_HOOK_CODE, on_dll_code, begin=env.DLL_HOOK_BEGIN, end=env.DLL_HOOK_END)
     uc.hook_add(unicorn.UC_HOOK_CODE, on_text_code, begin=code_va0, end=code_va1)
     uc.hook_add(unicorn.UC_HOOK_INSN, on_syscall, None, 1, 0, uc_x86.UC_X86_INS_SYSCALL)
     uc.hook_add(unicorn.UC_HOOK_INSN, on_cpuid, None, 1, 0, uc_x86.UC_X86_INS_CPUID)
     uc.hook_add(unicorn.UC_HOOK_CODE, env.on_exc_ret, begin=env.EXC_RET_SENTINEL, end=env.EXC_RET_SENTINEL)
     uc.hook_add(unicorn.UC_HOOK_INTR, env.on_intr)
+    uc.hook_add(unicorn.UC_HOOK_MEM_UNMAPPED, on_mem_unmapped)
 
     start_rip = img_base + opt.AddressOfEntryPoint
     emu_err = None
@@ -133,13 +148,15 @@ def trace_unpack(target_path: Path, recon: dict, out_dir: Path | None = None, ma
         try:
             uc.emu_start(cur_rip, env.RET_SENTINEL, count=15_000_000)
         except unicorn.UcError as exc:
-            emu_err = f"{exc} rip=0x{uc.reg_read(uc_x86.UC_X86_REG_RIP):x} rsp=0x{uc.reg_read(uc_x86.UC_X86_REG_RSP):x}"
+            flt = f" fault={last_fault[0]}" if last_fault[0] else ""
+            emu_err = f"{exc}{flt} rip=0x{uc.reg_read(uc_x86.UC_X86_REG_RIP):x} rsp=0x{uc.reg_read(uc_x86.UC_X86_REG_RSP):x}"
             break
         rip_now = uc.reg_read(uc_x86.UC_X86_REG_RIP)
         if rip_now == env.RET_SENTINEL or any(e["api"].endswith(("HardError", "ExitProcess", "FatalExit", "RtlExitUserProcess")) for e in env.api_events[-2:]):
             break
 
     full_dump = bytes(uc.mem_read(img_base, img_size))
+    heap_ctx = env.extract_heap_context(full_dump)
     zero_secs = [
         (s["name"], img_base + s["va"], img_base + s["va"] + align_up(s["vsize"]))
         for s in recon["sections"] if s["raw_size"] == 0
@@ -147,18 +164,22 @@ def trace_unpack(target_path: Path, recon: dict, out_dir: Path | None = None, ma
     write_hits = {}
     for sname, sv, se in zero_secs:
         r0, r1 = sv - img_base, se - img_base
-        nz = [i for i, b in enumerate(full_dump[r0:r1]) if b != 0]
-        if nz:
-            write_hits[sname] = {"nonzero_bytes": len(nz), "min": hex(sv + nz[0]), "max": hex(sv + nz[-1] + 1)}
+        chunk = full_dump[r0:r1]
+        nz_cnt = len(chunk) - chunk.count(0)
+        if nz_cnt:
+            write_hits[sname] = {"nonzero_bytes": nz_cnt, "min": hex(sv), "max": hex(se)}
 
     pe.close()
     summary = {
+        "engine": "emu",
+        "runtime_image_base": hex(img_base),
         "oep": oep_hit[0],
         "code_sec": code_sec_rec["name"],
         "code_range": [hex(code_sec_rec["va"]), hex(code_sec_rec["va"] + code_sec_rec["vsize"])],
         "bounced_pre_oep": bounced_pre_oep,
         "emu_err": emu_err,
         "write_hits": write_hits,
+        "heap_ctx": heap_ctx,
         "dll_bases": {dn: hex(db) for dn, (db, _) in env.dll_meta.items()},
         "api_count": len(env.api_events),
         "apis": env.api_events,

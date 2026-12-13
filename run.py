@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -32,8 +32,12 @@ def main():
     ap.add_argument("-o", "--output", dest="output_flag", default=None, help="unpacked output path")
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--keep-workdir", action="store_true")
+    ap.add_argument("--engine", choices=("auto", "native", "emu"), default="auto", help="unpack engine: auto (native silicon -> emu fallback), native, or emu (sandboxed Unicorn)")
+    ap.add_argument("--timeout", type=float, default=12.0, help="native OEP trap timeout in seconds")
     ap.add_argument("--max-chunks", type=int, default=1000)
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--no-iat-patch", action="store_true", help="keep original VMP import stubs in .text (useful for running CRC-protected virtualized binaries)")
+    ap.add_argument("--keep-packer", action="store_true", help="retain the packer entrypoint section in rebuilt PE")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
@@ -51,6 +55,10 @@ def main():
         keep_workdir=args.keep_workdir or bool(args.workdir),
         max_chunks=args.max_chunks,
         force=args.force,
+        patch_iat=not args.no_iat_patch,
+        keep_packer=args.keep_packer,
+        engine=args.engine,
+        native_timeout=args.timeout,
         quiet=args.quiet,
     )
     if args.quiet:
