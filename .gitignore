@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+*_work/
+*_dump.bin
+*_diag.json
