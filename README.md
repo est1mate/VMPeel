@@ -1,4 +1,4 @@
-# VMPeel
+# VMPunpacker
 
 x64 unpacker and IAT rebuilder for VMProtect PE32+ executables. Supports both pure-packed builds and packed + virtualized/mutated builds (preserving App VM sections and heap context so the unpacked binary is ready for analysis and devirtualization in IDA).
 
